@@ -100,7 +100,11 @@ test_model_negbinom <- function(dd, L = NULL, model_label = "negbinom_EBapprox")
   coef_nms <- names(beta)
   theta_val <- glmmTMB::sigma(m1)
 
-  Lm <- if (is.null(L)) .nb_contrast(coef_nms) else L
+  # When exontest.R passes the standard groups-contrast L (rownames "groups<level>",
+  # colnames the contrast names), translate it into the groups:part interaction contrast
+  # on this fit's coefficients, PRESERVING the contrast names so downstream joins
+  # (lfc_summary, eval) key identically to the beta-binomial arm.
+  Lm <- if (is.null(L)) .nb_contrast(coef_nms) else .nb_contrast_from_groupL(L, coef_nms)
   results <- lapply(colnames(Lm), function(ctr_name) {
     l_full <- Lm[, ctr_name]
     if (!all(names(l_full)[l_full != 0] %in% coef_nms)) return(NULL)
@@ -132,6 +136,28 @@ test_model_negbinom <- function(dd, L = NULL, model_label = "negbinom_EBapprox")
     id     = factor(rep(id, 2)),
     stringsAsFactors = FALSE)
   ld
+}
+
+# Translate a standard groups-contrast L (rownames "groups<level>", one column per
+# named contrast, -1 ref / +1 trt) into the groups:part interaction contrast on the NB
+# fit's coefficients ("groups<level>:partdiff" / ":partref"), preserving the column
+# names. The differential-usage signal for a trt-vs-ref contrast is the change in the
+# (partdiff - partref) split between the two group levels.
+.nb_contrast_from_groupL <- function(L, coef_nms) {
+  out <- matrix(0, nrow = length(coef_nms), ncol = ncol(L),
+                dimnames = list(coef_nms, colnames(L)))
+  for (cn in colnames(L)) {
+    trt <- rownames(L)[L[, cn] > 0]        # "groups<trt>"
+    ref <- rownames(L)[L[, cn] < 0]        # "groups<ref>"
+    if (length(trt) != 1 || length(ref) != 1) next
+    td <- paste0(trt, ":partdiff"); tr <- paste0(trt, ":partref")
+    rd <- paste0(ref, ":partdiff"); rr <- paste0(ref, ":partref")
+    if (all(c(td, tr, rd, rr) %in% coef_nms)) {
+      out[td, cn] <-  1; out[tr, cn] <- -1
+      out[rd, cn] <- -1; out[rr, cn] <-  1
+    }
+  }
+  out
 }
 
 # differential-usage contrast on the groups:part interaction coefficients:

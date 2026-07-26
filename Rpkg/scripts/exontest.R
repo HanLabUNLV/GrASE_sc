@@ -265,6 +265,34 @@ if (model == 'betabinom_EBmap' || model == 'betabinom_EBapprox') {
   prec_mod_file <- sub("\\.([^.]+)$", ".moderated.\\1", prec_file)
   write.table(prec_table, paste0(outdir, '/', prec_mod_file), sep="\t", quote=FALSE, row.names=FALSE)
   rm(baseMean_df_all)
+} else if (model == 'negbinom_EB' || model == 'mixedbinom_EB') {
+
+  # Dispersion EB for the new adjacent-exon models: SAME structure as
+  # betabinom_EBapprox, but the per-event estimator differs (theta for NB,
+  # logit-normal variance for mixed). Reuse the confirmed generic estimator scaffold
+  # run_map_for_comparison with the model's prior_fn; its output columns
+  # (phi/var_phi/identifiable/comparison) match what the shared moderate_phi_log_scale
+  # consumes downstream.
+  if (is.null(opt$phi)) stop("--phi is required for model '", model, "'")
+  rm(splitcnts); gc()
+  est_fn <- if (model == 'negbinom_EB') estimate_theta else estimate_logitnormal_var
+  if (file.exists(paste0(outdir, "/", phifile))) {
+    phi_df <- read.table(paste0(outdir, '/', phifile), header = TRUE, row.names = NULL)
+  } else {
+    message("Estimating dispersion for diff1 vs ref...")
+    phi_d1r <- run_map_for_comparison(sc_d1r, "diff1_vs_ref", prior_fn = est_fn,
+                 err_log = paste0(model, ".disp.errors.diff1_vs_ref.log"), mc_cores = mc_cores)
+    message("Estimating dispersion for diff2 vs ref...")
+    phi_d2r <- run_map_for_comparison(sc_d2r, "diff2_vs_ref", prior_fn = est_fn,
+                 err_log = paste0(model, ".disp.errors.diff2_vs_ref.log"), mc_cores = mc_cores)
+    phi_df <- bind_rows(phi_d1r, phi_d2r)
+    rm(phi_d1r, phi_d2r)
+    write.table(phi_df, file = paste0(outdir, '/', phifile), quote = FALSE, sep = "\t", row.names = FALSE)
+  }
+} else if (model == 'mixedbinom_rmats') {
+  # rMATS proxy: the logit-normal variance is computed per-event inside the test
+  # (rmats_logitnormal_var); no dispersion pre-estimation / moderation needed.
+  rm(splitcnts); gc()
 }
 
 # Per Gene Model Estimation
@@ -547,6 +575,62 @@ if (model == 'betabinom_EBmap') {
   results <- add_significant(results, padj_thr, delta, min_dpi)
   write.table(results, file = out_resultfile, quote = FALSE, sep = "\t", row.names = FALSE)
 
+} else if (model == 'negbinom_EB' || model == 'mixedbinom_EB' || model == 'mixedbinom_rmats') {
+
+  # SAME run/output path as betabinom_EBapprox (global-mean moderation ->
+  # run_one_comparison -> baseMean/lfc join -> adjust_pvalues -> add_significant ->
+  # write), so ONLY the model (test_fn / dispersion mode) varies. Everything
+  # downstream, including the shared annotation below, is identical to the confirmed
+  # beta-binomial arm. The standard groups-contrast L is passed through unchanged;
+  # each model maps it to its own coefficient space while preserving contrast names.
+  if (model != 'mixedbinom_rmats') {
+    phi_table <- phi_df %>%
+      filter(!is.na(comparison)) %>%
+      group_by(comparison) %>%
+      group_modify(~ moderate_phi_log_scale(.x)) %>%
+      ungroup()
+    sc_d1r_eb <- sc_d1r %>% left_join(phi_table, by = c("gene", "event", "comparison"))
+    sc_d2r_eb <- sc_d2r %>% left_join(phi_table, by = c("gene", "event", "comparison"))
+    sc_d1r_eb <- impute_z_mod(sc_d1r_eb, phi_table)
+    sc_d2r_eb <- impute_z_mod(sc_d2r_eb, phi_table)
+    phi_mod_file <- sub("\\.([^.]+)$", ".approx.moderated.\\1", phifile)
+    write.table(phi_table, file = paste0(outdir, '/', phi_mod_file), sep = "\t", quote = FALSE, row.names = FALSE)
+    sc_both_eb <- bind_rows(sc_d1r_eb, sc_d2r_eb)
+    rm(phi_df, phi_table, sc_d1r_eb, sc_d2r_eb)
+  } else {
+    sc_both_eb <- bind_rows(sc_d1r, sc_d2r)   # rMATS variance computed in-test; no z_mod
+  }
+  if (exists("sc_d1r")) rm(sc_d1r, sc_d2r)
+  gc()
+
+  test_fn <- if (model == 'negbinom_EB') test_model_negbinom else test_model_mixedbinom
+  run_args <- list(sc_both_eb, test_fn = test_fn,
+                   err_log = paste0(model, ".errors.log"),
+                   model_label = model, L = L,
+                   checkpoint_prefix = paste0(outdir, "/ckpt_lrt_", out_prefix, "_", model),
+                   mc_cores = mc_cores)
+  if (model == 'mixedbinom_rmats') run_args$disp <- "rmats"
+  if (model == 'mixedbinom_EB')    run_args$disp <- "EB"
+  results <- do.call(run_one_comparison, run_args)
+  rm(sc_both_eb)
+  results <- results %>%
+    left_join(baseMean_df, by = c("gene", "event", "comparison")) %>%
+    left_join(lfc_summary_all, by = c("gene", "event", "comparison", "contrast"))
+
+  if (nrow(results) > 0) {
+    results <- results %>%
+      group_by(contrast) %>%
+      group_modify(~ {
+        r <- .x; r$pvalue <- r$p.value
+        r <- adjust_pvalues(r, independentFiltering = indep_filter, alpha = 0.05, method = padj_method)
+        r$pvalue <- NULL; r
+      }) %>%
+      ungroup()
+  }
+
+  results <- add_significant(results, padj_thr, delta, min_dpi)
+  write.table(results, file = out_resultfile, quote = FALSE, sep = "\t", row.names = FALSE)
+
 } else if (model == 'dirmult_EBplugin') {
 
   splitcnts_eb <- splitcnts %>%
@@ -648,7 +732,7 @@ if (model == 'betabinom_EBmap') {
 
 } else {
   print ("model misspecified")
-  print ("choose between betabinom_EBmap, betabinom_EBapprox, betabinom_MLE, dirmult_EBplugin, wilcoxon")
+  print ("choose between betabinom_EBmap, betabinom_EBapprox, betabinom_MLE, negbinom_EB, mixedbinom_EB, mixedbinom_rmats, dirmult_EBplugin, wilcoxon")
 
 }
 
