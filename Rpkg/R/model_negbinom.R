@@ -26,7 +26,7 @@
 #' @param dd one event's rows: gene, event, y (=diff), n, groups.
 #' @return data.frame(gene, event, phi, var_phi, identifiable) or NULL.
 #' @export
-estimate_theta <- function(dd) {
+estimate_theta <- function(dd, norm = "none") {
   gene  <- unique(dd$gene)
   event <- unique(dd$event)
   dd <- dd[dd$n > 0, ]
@@ -34,8 +34,7 @@ estimate_theta <- function(dd) {
   ld <- .nb_long(dd)
   if (is.null(ld)) return(NULL)
   full <- length(unique(ld$groups)) >= 2
-  form <- stats::as.formula(
-    paste0("count ~ ", if (full) "0 + groups:part" else "0 + part", " + (1 | id)"))
+  form <- .nb_formula(full, norm)
   # Poisson null (same mean design) to test whether the NB dispersion is
   # identifiable (significant overdispersion beyond Poisson) -- mirrors the
   # beta-binomial-vs-binomial check in phi_estimate_glmmTMB.
@@ -72,7 +71,8 @@ estimate_theta <- function(dd) {
 #' @param model_label written to the `model` column.
 #' @return data.frame(gene,event,contrast,LRT,p.value,model,phi,effect_size) or NULL.
 #' @export
-test_model_negbinom <- function(dd, L = NULL, model_label = "negbinom_EBapprox") {
+test_model_negbinom <- function(dd, L = NULL, model_label = "negbinom_EBapprox",
+                                norm = "none") {
   gene  <- unique(dd$gene)
   event <- unique(dd$event)
   dd <- dd[dd$n > 0, ]
@@ -88,7 +88,7 @@ test_model_negbinom <- function(dd, L = NULL, model_label = "negbinom_EBapprox")
 
   m1 <- tryCatch(
     glmmTMB::glmmTMB(
-      count ~ 0 + groups:part + (1 | id),
+      .nb_formula(TRUE, norm),
       data = ld, family = glmmTMB::nbinom2,
       start = list(betadisp = target_log_theta),
       map   = list(betadisp = factor(NA))),   # fix theta (log-disp) at the EB value
@@ -135,7 +135,21 @@ test_model_negbinom <- function(dd, L = NULL, model_label = "negbinom_EBapprox")
     groups = factor(rep(as.character(dd$groups), 2)),
     id     = factor(rep(id, 2)),
     stringsAsFactors = FALSE)
+  # optional per-cell size-factor offset (log scale); a cell's diff and ref rows share it.
+  if ("log_sf" %in% names(dd)) ld$log_sf <- rep(dd$log_sf, 2)
   ld
+}
+
+# build the NB mean formula for a given normalization mode:
+#   "none"        count ~ <mean> + (1|id)                        [current default]
+#   "offset_id"   count ~ <mean> + (1|id) + offset(log_sf)       [RE + size-factor offset]
+#   "offset_only" count ~ <mean> + offset(log_sf)                [offset replaces the RE;
+#                                                                 no random effect -> no integration]
+.nb_formula <- function(full, norm = "none") {
+  mean_part <- if (full) "0 + groups:part" else "0 + part"
+  re  <- if (norm == "offset_only") "" else " + (1 | id)"
+  off <- if (norm %in% c("offset_id", "offset_only")) " + offset(log_sf)" else ""
+  stats::as.formula(paste0("count ~ ", mean_part, re, off))
 }
 
 # Translate a standard groups-contrast L (rownames "groups<level>", one column per
